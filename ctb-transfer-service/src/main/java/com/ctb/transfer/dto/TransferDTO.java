@@ -15,6 +15,7 @@ public record TransferDTO(String transferNo,
                           String status,
                           String xid,
                           String failReason,
+                          LocalDateTime finishedAt,
                           LocalDateTime createdAt,
                           LocalDateTime updatedAt) {
 }

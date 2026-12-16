@@ -2,9 +2,14 @@ package com.ctb.account.api;
 
 import com.ctb.account.api.dto.AccountDTO;
 import com.ctb.account.api.dto.BankInfoDTO;
+import com.ctb.account.api.dto.ClearingStatementDTO;
+import com.ctb.account.api.dto.InternalCheckDTO;
 import com.ctb.account.api.dto.TccTransferRequest;
 import com.ctb.account.api.dto.TransferLegDTO;
 import com.ctb.common.api.Result;
+
+import java.time.LocalDate;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -48,4 +53,13 @@ public interface AccountApi {
     @GetMapping("/api/tcc/transfers/{transferNo}")
     Result<TransferLegDTO> queryTransferLeg(@PathVariable("transferNo") String transferNo,
                                             @RequestParam("direction") String direction);
+
+    /** 银行内部日终检查：流水、分录、余额、冻结金额相互核对 */
+    @GetMapping("/api/recon/internal-check")
+    Result<InternalCheckDTO> internalCheck();
+
+    /** 某日的跨行清算对账单（按入账时间划分日期） */
+    @GetMapping("/api/recon/clearing-statement")
+    Result<ClearingStatementDTO> clearingStatement(
+            @RequestParam("date") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date);
 }

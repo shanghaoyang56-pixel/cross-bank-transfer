@@ -21,6 +21,8 @@ public class AccountTxn {
     private BigDecimal amount;
     private BigDecimal balanceAfter;
     private TxnStatus status;
+    /** 入账时间（会计日期依据） */
+    private LocalDateTime postedAt;
     private String remark;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -45,6 +47,8 @@ public class AccountTxn {
     public void setBalanceAfter(BigDecimal balanceAfter) { this.balanceAfter = balanceAfter; }
     public TxnStatus getStatus() { return status; }
     public void setStatus(TxnStatus status) { this.status = status; }
+    public LocalDateTime getPostedAt() { return postedAt; }
+    public void setPostedAt(LocalDateTime postedAt) { this.postedAt = postedAt; }
     public String getRemark() { return remark; }
     public void setRemark(String remark) { this.remark = remark; }
     public LocalDateTime getCreatedAt() { return createdAt; }

@@ -5,11 +5,14 @@ import com.ctb.account.api.dto.AccountDTO;
 import com.ctb.account.api.dto.AccountTxnDTO;
 import com.ctb.account.api.dto.AmountRequest;
 import com.ctb.account.api.dto.BankInfoDTO;
+import com.ctb.account.api.dto.ClearingStatementDTO;
+import com.ctb.account.api.dto.InternalCheckDTO;
 import com.ctb.account.api.dto.OpenAccountRequest;
 import com.ctb.account.api.dto.TccTransferRequest;
 import com.ctb.account.api.dto.TransferLegDTO;
 import com.ctb.account.api.dto.TrialBalanceDTO;
 import com.ctb.account.config.BankProperties;
+import com.ctb.account.recon.BankReconService;
 import com.ctb.account.service.AccountService;
 import com.ctb.account.service.LedgerService;
 import com.ctb.account.tcc.TransferInTccAction;
@@ -24,6 +27,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.LocalDate;
 import java.util.List;
 
 @RestController
@@ -35,16 +39,19 @@ public class AccountController implements AccountApi {
     private final JdbcTemplate jdbcTemplate;
     private final TransferOutTccAction transferOutTccAction;
     private final TransferInTccAction transferInTccAction;
+    private final BankReconService bankReconService;
 
     public AccountController(AccountService accountService, LedgerService ledgerService,
                              BankProperties bankProperties, JdbcTemplate jdbcTemplate,
-                             TransferOutTccAction transferOutTccAction, TransferInTccAction transferInTccAction) {
+                             TransferOutTccAction transferOutTccAction, TransferInTccAction transferInTccAction,
+                             BankReconService bankReconService) {
         this.accountService = accountService;
         this.ledgerService = ledgerService;
         this.bankProperties = bankProperties;
         this.jdbcTemplate = jdbcTemplate;
         this.transferOutTccAction = transferOutTccAction;
         this.transferInTccAction = transferInTccAction;
+        this.bankReconService = bankReconService;
     }
 
     // ----------------------------------------------------------- 服务间接口（AccountApi）
@@ -86,6 +93,16 @@ public class AccountController implements AccountApi {
     @Override
     public Result<TransferLegDTO> queryTransferLeg(String transferNo, String direction) {
         return Result.ok(accountService.queryTransferLeg(transferNo, direction));
+    }
+
+    @Override
+    public Result<InternalCheckDTO> internalCheck() {
+        return Result.ok(bankReconService.internalCheck());
+    }
+
+    @Override
+    public Result<ClearingStatementDTO> clearingStatement(LocalDate date) {
+        return Result.ok(bankReconService.clearingStatement(date));
     }
 
     // ----------------------------------------------------------- 银行内部接口

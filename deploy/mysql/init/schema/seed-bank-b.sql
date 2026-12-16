@@ -21,3 +21,5 @@ INSERT INTO journal_entry (entry_no, txn_id, biz_no, gl_code, account_no, direct
     UNION ALL
     SELECT 'JE-OPEN-6220000200000002', id, biz_no, '2011', account_no, 'C', amount FROM account_txn WHERE txn_no = 'TXN-OPEN-6220000200000002';
 
+-- 开户存入的入账时间即创建时间
+UPDATE account_txn SET posted_at = created_at WHERE status = 'POSTED' AND posted_at IS NULL;

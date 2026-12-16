@@ -24,6 +24,8 @@ public class TransferOrder {
     private TransferStatus status;
     private String xid;
     private String failReason;
+    /** 进入终态的时间，日终对账按此划分日期 */
+    private LocalDateTime finishedAt;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
@@ -53,6 +55,8 @@ public class TransferOrder {
     public void setXid(String xid) { this.xid = xid; }
     public String getFailReason() { return failReason; }
     public void setFailReason(String failReason) { this.failReason = failReason; }
+    public LocalDateTime getFinishedAt() { return finishedAt; }
+    public void setFinishedAt(LocalDateTime finishedAt) { this.finishedAt = finishedAt; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
     public LocalDateTime getUpdatedAt() { return updatedAt; }

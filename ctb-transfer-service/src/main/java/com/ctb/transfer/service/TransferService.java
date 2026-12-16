@@ -148,6 +148,9 @@ public class TransferService {
         if (xid != null) {
             update.set(TransferOrder::getXid, xid);
         }
+        if (to == TransferStatus.SUCCESS || to == TransferStatus.FAILED) {
+            update.setSql("finished_at = NOW(3)");
+        }
         return orderMapper.update(null, update) == 1;
     }
 
@@ -212,6 +215,6 @@ public class TransferService {
     static TransferDTO toDto(TransferOrder o) {
         return new TransferDTO(o.getTransferNo(), o.getRequestId(), o.getPayerBank(), o.getPayerAccountNo(),
                 o.getPayeeBank(), o.getPayeeAccountNo(), o.getPayeeName(), o.getAmount(), o.getCurrency(),
-                o.getStatus().name(), o.getXid(), o.getFailReason(), o.getCreatedAt(), o.getUpdatedAt());
+                o.getStatus().name(), o.getXid(), o.getFailReason(), o.getFinishedAt(), o.getCreatedAt(), o.getUpdatedAt());
     }
 }

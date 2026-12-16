@@ -189,6 +189,10 @@ public class AccountService {
         txn.setStatus(TxnStatus.POSTED);
         txn.setRemark(remark);
         txnMapper.insert(txn);
+        // 入账时间取数据库时间，与日终对账的日期口径一致
+        txnMapper.update(null, new LambdaUpdateWrapper<AccountTxn>()
+                .setSql("posted_at = NOW(3)")
+                .eq(AccountTxn::getId, txn.getId()));
 
         ledgerService.post(txn);
         return txnMapper.selectById(txn.getId());
@@ -244,6 +248,6 @@ public class AccountService {
     static AccountTxnDTO toDto(AccountTxn t) {
         return new AccountTxnDTO(t.getTxnNo(), t.getAccountNo(), t.getBizNo(), t.getTxnType().name(),
                 t.getDirection().name(), t.getAmount(), t.getBalanceAfter(), t.getStatus().name(),
-                t.getRemark(), t.getCreatedAt());
+                t.getRemark(), t.getCreatedAt(), t.getPostedAt());
     }
 }

@@ -54,6 +54,7 @@ CREATE TABLE account_txn (
     amount         DECIMAL(19, 4) NOT NULL,
     balance_after  DECIMAL(19, 4) NULL COMMENT '入账后余额，入账(POSTED)时写入',
     status         VARCHAR(16)    NOT NULL COMMENT 'PENDING 待入账(TCC Try) / POSTED 已入账 / CANCELLED 已撤销',
+    posted_at      DATETIME(3)    NULL COMMENT '入账时间，会计日期以此为准（TCC 交易为 Confirm 时间，而非 Try 时间）',
     remark         VARCHAR(128)   NULL,
     created_at     DATETIME(3)    NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at     DATETIME(3)    NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
@@ -62,6 +63,7 @@ CREATE TABLE account_txn (
     -- 同一业务单在同一账户同一方向只能有一条流水：从数据库层面防止重复记账
     UNIQUE KEY uk_biz_account_direction (biz_no, account_id, direction),
     KEY idx_account_created (account_id, created_at),
+    KEY idx_posted_at (posted_at),
     CONSTRAINT ck_txn_amount_positive CHECK (amount > 0)
 ) ENGINE = InnoDB COMMENT = '账户交易流水';
 

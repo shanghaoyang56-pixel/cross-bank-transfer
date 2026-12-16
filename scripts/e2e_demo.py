@@ -11,8 +11,12 @@
   python3 scripts/e2e_demo.py --reconcile  # 追加场景 6-7（结果未知 -> 核实），约 2 分钟
       需要 transfer-service 额外带参数：
       --ctb.transfer.reconcile.min-age-seconds=40 --ctb.transfer.reconcile.interval-ms=5000
+  python3 scripts/e2e_demo.py --recon      # 追加场景 8-10（日终清算对账），约 1 分钟
+      需要 transfer-service 额外带参数（关闭定时核实，让对账自己去推进“处理中”的转账单）：
+      --ctb.transfer.reconcile.enabled=false --ctb.transfer.reconcile.min-age-seconds=40
+      场景 9 会用 docker exec 临时篡改 B 行数据库再恢复
 """
-import json, sys, time, urllib.request
+import json, subprocess, sys, time, urllib.request
 def call(method, url, body=None, headers=None):
     req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None,
                                  headers={"Content-Type": "application/json", **(headers or {})})
@@ -20,9 +24,9 @@ def call(method, url, body=None, headers=None):
 def acct(bank, no):
     d = call("GET", f"http://localhost:{8081 if bank=='A' else 8082}/api/accounts/{no}")["data"]
     return f"{d['customerName']} 余额={d['balance']} 冻结={d['frozenAmount']}"
-def transfer(rid, payer, payee, name, amt, fault=None):
+def transfer(rid, payer, payee, name, amt, fault=None, payer_bank="A", payee_bank="B"):
     r = call("POST", "http://localhost:8080/api/transfers",
-             {"requestId": rid, "payerBank": "A", "payerAccountNo": payer, "payeeBank": "B",
+             {"requestId": rid, "payerBank": payer_bank, "payerAccountNo": payer, "payeeBank": payee_bank,
               "payeeAccountNo": payee, "payeeName": name, "amount": amt},
              {"X-Fault-Injection": fault} if fault else None)
     d = r["data"]
@@ -68,3 +72,34 @@ if "--reconcile" in sys.argv:
         tb = call("GET", f"http://localhost:{port}/api/ledger/trial-balance")["data"]
         print(f"{bank} 行：借贷平衡={tb['balanced']} 总分核对={tb['depositReconciled']}")
 
+
+if "--recon" in sys.argv:
+    def recon(method="POST"):
+        r = call(method, "http://localhost:8080/api/recon/clearing")["data"]
+        print(f"  对账 {r['bizDate']} 批次{r['batchId']}：{r['status']}  成功转账 {r['orderCount']} 笔 {r['orderAmount']}"
+              f"  A→B {r['aToBAmount']}  B→A {r['bToAAmount']}  A 行应付 B 行净额 {r['netAmount']}  待处理差错 {r['errorCount']}")
+        for bank, c in r["bankChecks"].items():
+            print(f"    {bank} 行内部检查：{'通过' if c['passed'] else '未通过'}")
+        for d in r["discrepancies"]:
+            print(f"    差错#{d['id']} [{d['severity']}/{d['status']}] {d['type']} {d['transferNo'] or ''} {d['bankCode'] or ''}：{d['detail']}")
+        return r
+    def mysql(sql):
+        subprocess.run(["docker", "exec", "ctb-mysql", "mysql", "-uroot", "-proot123456", "--default-character-set=utf8mb4",
+                        "bank_b", "-e", sql], check=True, stderr=subprocess.DEVNULL)
+    print()
+    print("场景8 反方向转账后对账：赵六(B) -> 张三(A) 30")
+    transfer("e2e-8", B1, A1, "张三", 30, payer_bank="B", payee_bank="A")
+    recon()
+    print("场景9 B 行账户余额被改动（模拟数据被篡改/程序 bug），对账发现后恢复再对账")
+    mysql(f"UPDATE account SET balance = balance + 1 WHERE account_no = '{B1}'")
+    recon()
+    mysql(f"UPDATE account SET balance = balance - 1 WHERE account_no = '{B1}'")
+    recon()
+    print("场景10 提交成功但响应丢失，转账单停在处理中：张三(A) -> 孙七(B) 20")
+    t10 = transfer("e2e-10", A1, B2, "孙七", 20, "COMMIT_RESPONSE_LOST")
+    print("  立即对账：转账单停留不足 40 秒，核实任务不处理，记为待处理差错")
+    recon()
+    print("  等待 45 秒后重新对账：核实两家银行流水后推进为成功，差错自动处理")
+    time.sleep(45)
+    recon()
+    print("  转账单：", call("GET", f"http://localhost:8080/api/transfers/{t10['transferNo']}")["data"]["status"])

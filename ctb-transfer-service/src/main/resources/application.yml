@@ -62,3 +62,8 @@ ctb:
       min-age-seconds: 60
       interval-ms: 30000
       batch-size: 100
+
+  # 日终清算对账：每天 00:30（北京时间）对前一天对账
+  recon:
+    enabled: true
+    cron: "0 30 0 * * *"

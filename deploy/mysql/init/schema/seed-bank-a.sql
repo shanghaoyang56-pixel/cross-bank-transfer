@@ -23,3 +23,5 @@ INSERT INTO journal_entry (entry_no, txn_id, biz_no, gl_code, account_no, direct
 
 INSERT INTO account (account_no, customer_name, balance) VALUES ('6210000100000003', '王五', 0.00);  -- 零余额开户，无存入流水
 
+-- 开户存入的入账时间即创建时间
+UPDATE account_txn SET posted_at = created_at WHERE status = 'POSTED' AND posted_at IS NULL;

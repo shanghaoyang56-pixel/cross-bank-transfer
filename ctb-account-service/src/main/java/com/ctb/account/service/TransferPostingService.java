@@ -128,6 +128,7 @@ public class TransferPostingService {
         int updated = txnMapper.update(null, new LambdaUpdateWrapper<AccountTxn>()
                 .set(AccountTxn::getStatus, TxnStatus.POSTED)
                 .set(AccountTxn::getBalanceAfter, balanceAfter)
+                .setSql("posted_at = NOW(3)")
                 .eq(AccountTxn::getId, txn.getId())
                 .eq(AccountTxn::getStatus, TxnStatus.PENDING));
         if (updated == 0) {

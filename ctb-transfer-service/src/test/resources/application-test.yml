@@ -17,3 +17,5 @@ ctb:
       # 测试中手动调用，不启用定时任务
       enabled: false
       min-age-seconds: 60
+  recon:
+    enabled: false

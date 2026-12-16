@@ -52,7 +52,9 @@ deploy/               docker-compose 与数据库初始化脚本
 | `gl_account` | 会计科目：1001 库存现金、2011 吸收存款、3001 清算资金往来 | `acc_gl_account` |
 | `journal_entry` | 会计分录：每笔入账一借一贷，借贷必相等 | `acc_gl_journal_entry` |
 
-转账库 `ctb_transfer`：`transfer_order`（转账单，`request_id` 唯一索引用于幂等）。
+转账库 `ctb_transfer`：`transfer_order`（转账单，`request_id` 唯一索引用于幂等；`finished_at` 为完成时间，日终对账按它划分日期）、`recon_batch`（日终对账批次）、`recon_discrepancy`（对账差错）。
+
+`account_txn.posted_at` 是流水的入账时间（PENDING 流水在 Confirm 时才入账），银行侧清算对账单按它划分日期。
 
 关键约束：
 
@@ -60,7 +62,7 @@ deploy/               docker-compose 与数据库初始化脚本
 - `account_txn` 上的 `(biz_no, account_id, direction)` 唯一索引：同一转账单不会在同一账户重复记账。
 - 不变量：科目 2011（吸收存款）的贷方余额 = 所有客户账户 `balance` 之和。这是日终对账的依据。
 
-跨行转账的会计分录（规划）：
+跨行转账的会计分录：
 
 | | 借 | 贷 |
 |---|---|---|
@@ -109,6 +111,14 @@ python3 scripts/e2e_demo.py
 java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar --ctb.transfer.fault-injection-enabled=true \
      --ctb.transfer.reconcile.min-age-seconds=40 --ctb.transfer.reconcile.interval-ms=5000
 python3 scripts/e2e_demo.py --reconcile
+```
+
+追加演示“日终清算对账”（场景 8-10，约 1 分钟；场景 9 会用 `docker exec` 临时改动 B 行数据库再恢复）。这里关闭定时核实，让对账自己去推进“处理中”的转账单：
+
+```bash
+java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar --ctb.transfer.fault-injection-enabled=true \
+     --ctb.transfer.reconcile.enabled=false --ctb.transfer.reconcile.min-age-seconds=40
+python3 scripts/e2e_demo.py --recon
 ```
 
 运行测试（需要本机 Docker，集成测试会用 Testcontainers 启动真实的 MySQL 8.0）：
@@ -273,6 +283,54 @@ Seata Fence 的空回滚处理方式和本项目第一版相同。第一版在 R
 2. **二阶段拿不到 Try 的参数**：`@BusinessActionContextParameter` 最初只标在接口参数上，Seata 代理拦截的是实现类的方法，读不到这些注解，导致 Confirm/Cancel 的上下文为空、一直失败重试。修复：在实现类参数上标注。已经注册到 TC 的分支上下文无法补救，只能人工处理，所以生产环境必须监控 TC 的重试告警。
 3. **同名资源的路由**：A、B 两行运行同一份代码，向 TC 注册的资源名相同。原实例连接断开时，TC 可能把二阶段请求转给同名资源的其他应用。`TccBranchGuard` 会校验上下文里的银行代码，不属于本行就返回失败，让 TC 稍后重试，避免在错误的银行里做一次“空回滚”，导致冻结资金永远得不到释放。上面第 2 个坑正是被这道校验拦住的。
 4. **`Set.of` 遇到重复元素会抛异常**：核实任务最初用 `Set.of(付款行状态, 收款行状态)` 做判断，两边状态相同（例如都是 NONE）时直接抛 `IllegalArgumentException`，导致这类转账单永远核实不了。单元测试发现了这个问题，已改为 `List.of`。
+5. **对账时当场推进成功的转账单没有计入当批**：最初的写法先查出当日成功的转账单，再在勾对剩余银行记录时调用核实任务推进“处理中”的转账单。端到端演示里，一笔提交响应丢失的转账在对账时被推进为成功，批次却显示 2 笔 130 元，实际是 3 笔 150 元，轧差也少了 20。单元测试没覆盖到，因为测试只断言了差错状态。修复：先推进，再加载成功转账单，并在测试里补上笔数和轧差的断言。
+
+## 日终对账（Step 5）
+
+转账成功不等于账一定对：程序 bug、人工改库、二阶段迟迟不完成、提交响应丢失，都可能让平台和银行的记录对不上。日终对账每天凌晨对前一天的数据做一次全面核对，分两层。
+
+### 第一层：银行内部检查（各行自己做）
+
+`GET /api/recon/internal-check`，返回每一项发现的问题：
+
+| 检查项 | 含义 |
+|---|---|
+| 试算平衡 | 所有科目借方合计 = 贷方合计 |
+| 总分核对 | 2011 吸收存款科目余额（总账）= 全部账户余额之和（分户账） |
+| 流水与分录 | 每条已入账流水恰好有一借一贷、金额相等的分录；未入账流水没有分录；没有找不到流水的分录 |
+| 余额与流水 | 每个账户的余额 = 该账户全部已入账流水的轧差 |
+| 冻结与待入账 | 每个账户的冻结金额 = 该账户 PENDING 转出流水之和 |
+| 长时间待入账 | PENDING 超过 10 分钟的流水（TCC 二阶段迟迟没完成） |
+
+总分核对只能发现“总数不对”，余额与流水核对能定位到具体账户。演示场景 9 把 B 行一个账户余额改大 1 元，两项同时报警：`总分不符；余额与流水不符 [账户 6220000200000001 余额 20071，流水轧差 20070]`。
+
+`GET /api/recon/clearing-statement?date=` 返回当日的跨行清算对账单：每笔已入账的跨行转账明细、转出合计、转入合计，以及 3001 清算资金往来科目当日的发生净额，并检查科目净额 = 转出 − 转入。
+
+### 第二层：平台清算对账（transfer-service）
+
+`POST /api/recon/clearing?date=` 生成一个对账批次，逐笔勾对“平台当日成功的转账单”和“两家银行当日的清算明细”：
+
+| 差错类型 | 场景 | 级别 / 处理 |
+|---|---|---|
+| `MISSING_AT_PAYER` / `MISSING_AT_PAYEE` | 平台成功，付款行 / 收款行没有入账 | 错误，人工处理 |
+| `AMOUNT_MISMATCH` | 两边都有，金额不同 | 错误，人工处理 |
+| `POSTED_WITHOUT_ORDER` | 银行有入账，平台没有这笔转账单 | 错误，人工处理 |
+| `POSTED_BUT_ORDER_NOT_SUCCESS` | 银行有入账，平台转账单不是成功 | 处理中的：调用 Step 4 的核实任务推进，成功即**自动处理**；已失败的：错误，人工处理 |
+| `CROSS_DAY` | 双方都已入账，但日期不同（如 23:59:59 完成，次日入账） | 提示，不影响对账结果 |
+| `BANK_INTERNAL_CHECK_FAILED` | 某行内部检查未通过 | 错误 |
+| `BANK_GL_INCONSISTENT` | 某行 3001 科目净额与清算明细轧差不符 | 错误 |
+
+没有待处理的错误时批次为 `BALANCED`，否则为 `UNBALANCED`。差错可以人工处理（`POST /api/recon/discrepancies/{id}/resolve {"note": "..."}`），处理后重新计算批次状态；也可以修复数据后重新对账，查询（`GET /api/recon/clearing?date=`）取最新批次。
+
+批次同时给出轧差结果：A→B 合计、B→A 合计、A 行应付 B 行的净额。真实的跨行清算就是按净额划拨的：演示中 A→B 120、B→A 30，只需要 A 行给 B 行划 90，而不是逐笔划 150。
+
+### 几个设计取舍
+
+- **日期口径统一用数据库时间**。平台按 `finished_at`，银行按 `posted_at`，都由 SQL 的 `NOW(3)` 写入；对账日期也取数据库的 `CURDATE()`。应用服务器和数据库时区不同（本项目里 JVM 是 UTC、MySQL 是 +08:00）时，用 Java 的 `LocalDateTime.now()` 会把同一笔交易分到不同日期。
+- **为什么平台成功的转账单在当日对账单里找不到时，还要再单笔查一次**：对账单只包含当日入账的记录，单笔查询能区分“跨日入账”（提示）和“真的没入账”（错误）。
+- **先推进“处理中”的转账单，再加载成功转账单**：否则当场推进成功的转账单不计入本批笔数和轧差（见“踩过的坑”第 5 条）。
+- **调用银行失败时不生成批次**：只拿到一家银行的数据就出结果，比没有结果更危险。定时任务失败会打 `[ALERT]` 日志，等待人工重跑。
+- **定时任务**：`ClearingReconJob` 每天 00:30（北京时间）对前一天对账，`ctb.recon.cron` 可配置。多实例部署需要分布式锁或交给 XXL-Job 一类的调度平台单点触发；重复执行只会多生成一个批次，不影响结果。
 
 ## 设计要点
 
@@ -314,5 +372,5 @@ UPDATE account SET balance = balance - #{amount}, version = version + 1
 - [x] **Step 2** 账户领域：开户、查询、存取款；余额变动同时写流水与复式分录；条件更新防超扣；请求号幂等；试算平衡
 - [x] **Step 3** 跨行转账（Seata TCC）：Try 冻结 / Confirm 扣减入账 / Cancel 解冻；手写事务控制表处理幂等、空回滚、悬挂；端到端演示与故障注入
 - [x] **Step 4** 结果未知的转账单按两行流水核实并推进；提交响应丢失、全局事务超时两种故障演示；TCC 控制表定期清理；与 Seata TCC Fence 对比
-- [ ] **Step 5** 日终对账：流水与分录核对、两行清算往来核对、差错处理
+- [x] **Step 5** 日终对账：银行内部检查（试算、总分、流水与分录、余额与流水、冻结与待入账）；平台与两行清算明细逐笔勾对、轧差；差错登记、自动处理与人工处理；每日定时任务
 - [ ] **Step 6** 压测与资金守恒验证（JMeter）；RocketMQ 事务消息方案对比
