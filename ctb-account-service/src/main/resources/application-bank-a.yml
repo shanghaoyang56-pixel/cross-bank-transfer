@@ -1,0 +1,11 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: bank-a-account-service
+
+ctb:
+  bank:
+    code: BANK_A
+    database: bank_a
