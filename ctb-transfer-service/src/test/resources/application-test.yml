@@ -1,0 +1,12 @@
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+    service-registry:
+      auto-registration:
+        enabled: false
+
+# 不连接 Seata Server：@GlobalTransactional 不生效，这里只测试转账单的编排与状态推进
+seata:
+  enabled: false

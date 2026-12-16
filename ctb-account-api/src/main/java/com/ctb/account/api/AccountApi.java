@@ -2,9 +2,12 @@ package com.ctb.account.api;
 
 import com.ctb.account.api.dto.AccountDTO;
 import com.ctb.account.api.dto.BankInfoDTO;
+import com.ctb.account.api.dto.TccTransferRequest;
 import com.ctb.common.api.Result;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 
 /**
  * 账户服务对外（服务间）契约。
@@ -13,7 +16,9 @@ import org.springframework.web.bind.annotation.PathVariable;
  * 这样接口路径、参数只定义一次，两边不会不一致。
  * <p>
  * 只放其他服务需要调用的接口。开户、存取款等银行内部操作不在这里。
- * Step 3 会在这里加入 TCC 的 Try/Confirm/Cancel 接口。
+ * <p>
+ * TCC 只有 Try 走 HTTP：由转账服务在全局事务中调用，XID 通过请求头透传。
+ * Confirm / Cancel 由 Seata TC 通过 RPC 直接回调账户服务，不经过这里。
  */
 public interface AccountApi {
 
@@ -23,4 +28,12 @@ public interface AccountApi {
     /** 查询账户。转账前用于校验收款账户是否存在、户名是否一致。 */
     @GetMapping("/api/accounts/{accountNo}")
     Result<AccountDTO> getAccount(@PathVariable("accountNo") String accountNo);
+
+    /** TCC Try（付款行）：冻结付款账户资金 */
+    @PostMapping("/api/tcc/transfer-out/try")
+    Result<Void> tryTransferOut(@RequestBody TccTransferRequest request);
+
+    /** TCC Try（收款行）：校验收款账户并登记待入账 */
+    @PostMapping("/api/tcc/transfer-in/try")
+    Result<Void> tryTransferIn(@RequestBody TccTransferRequest request);
 }

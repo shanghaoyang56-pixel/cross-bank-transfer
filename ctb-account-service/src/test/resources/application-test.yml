@@ -13,3 +13,7 @@ ctb:
     code: BANK_A
     database: test
     bin: "62100001"
+
+# 单元/集成测试不连接 Seata Server：TCC 动作作为普通 Bean 直接调用，由测试构造 BusinessActionContext
+seata:
+  enabled: false

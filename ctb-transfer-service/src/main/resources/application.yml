@@ -35,3 +35,19 @@ management:
 logging:
   level:
     com.ctb: debug
+
+# Seata 客户端：本项目只用 TCC 模式，不使用 AT，因此关闭数据源自动代理
+seata:
+  enabled: true
+  application-id: ${spring.application.name}
+  tx-service-group: ctb_tx_group
+  enable-auto-data-source-proxy: false
+  service:
+    vgroup-mapping:
+      ctb_tx_group: default
+    grouplist:
+      default: ${SEATA_ADDR:127.0.0.1:8091}
+  registry:
+    type: file
+  config:
+    type: file

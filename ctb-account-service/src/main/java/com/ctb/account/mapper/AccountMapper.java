@@ -40,6 +40,50 @@ public interface AccountMapper extends BaseMapper<Account> {
             """)
     int debit(@Param("id") Long id, @Param("amount") BigDecimal amount);
 
+    // ------------------------------------------------------------- 转账（TCC）专用
+
+    /**
+     * 冻结（TCC Try）：可用余额充足时增加冻结金额，账面余额不变。
+     *
+     * @return 0 表示可用余额不足或账户状态不是 ACTIVE
+     */
+    @Update("""
+            UPDATE account
+               SET frozen_amount = frozen_amount + #{amount}, version = version + 1
+             WHERE id = #{id} AND status = 'ACTIVE' AND balance - frozen_amount >= #{amount}
+            """)
+    int freeze(@Param("id") Long id, @Param("amount") BigDecimal amount);
+
+    /** 解冻（TCC Cancel） */
+    @Update("""
+            UPDATE account
+               SET frozen_amount = frozen_amount - #{amount}, version = version + 1
+             WHERE id = #{id} AND frozen_amount >= #{amount}
+            """)
+    int unfreeze(@Param("id") Long id, @Param("amount") BigDecimal amount);
+
+    /**
+     * 扣减已冻结的资金（TCC Confirm）：账面余额和冻结金额同时减少。
+     * 不检查账户状态：Try 已经冻结成功，Confirm 不允许因为业务原因失败。
+     */
+    @Update("""
+            UPDATE account
+               SET balance = balance - #{amount}, frozen_amount = frozen_amount - #{amount}, version = version + 1
+             WHERE id = #{id} AND frozen_amount >= #{amount}
+            """)
+    int deductFrozen(@Param("id") Long id, @Param("amount") BigDecimal amount);
+
+    /**
+     * 转入入账（TCC Confirm）。
+     * 不检查账户状态：Try 已经校验过，全局事务一旦决定提交，Confirm 必须成功。
+     */
+    @Update("""
+            UPDATE account
+               SET balance = balance + #{amount}, version = version + 1
+             WHERE id = #{id}
+            """)
+    int creditForConfirm(@Param("id") Long id, @Param("amount") BigDecimal amount);
+
     /** 分户账余额合计，用于总分核对 */
     @Select("SELECT COALESCE(SUM(balance), 0) FROM account")
     BigDecimal sumBalance();

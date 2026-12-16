@@ -81,10 +81,26 @@ mvn clean package -DskipTests
 # 3. 启动三个服务（分别在三个终端）
 java -jar ctb-account-service/target/ctb-account-service-0.1.0-SNAPSHOT.jar --spring.profiles.active=bank-a
 java -jar ctb-account-service/target/ctb-account-service-0.1.0-SNAPSHOT.jar --spring.profiles.active=bank-b
-java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar
+# 加上该参数才允许通过请求头注入故障，仅用于演示回滚
+java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar --ctb.transfer.fault-injection-enabled=true
 
 # 4. 连通性检查：转账服务 -> Nacos -> 两家银行 -> 各自数据库
 curl http://localhost:8080/api/banks
+```
+
+发起一笔跨行转账（张三 A 行 → 赵六 B 行）：
+
+```bash
+curl -X POST localhost:8080/api/transfers -H 'Content-Type: application/json' -d '{
+  "requestId": "demo-001", "amount": 100,
+  "payerBank": "A", "payerAccountNo": "6210000100000001",
+  "payeeBank": "B", "payeeAccountNo": "6220000200000001", "payeeName": "赵六"}'
+```
+
+一键跑完所有演示场景（正常转账、重复提交、故障回滚、余额不足、户名不符，最后打印两行试算平衡）：
+
+```bash
+python3 scripts/e2e_demo.py
 ```
 
 运行测试（需要本机 Docker，集成测试会用 Testcontainers 启动真实的 MySQL 8.0）：
@@ -132,6 +148,78 @@ curl -X POST localhost:8081/api/accounts/6210000100000001/withdraw \
 curl localhost:8081/api/ledger/trial-balance
 ```
 
+## 跨行转账（Step 3）
+
+### 流程
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant T as transfer-service (TM)
+    participant TC as Seata TC
+    participant A as A 行 (付款)
+    participant B as B 行 (收款)
+    C->>T: POST /api/transfers (requestId)
+    T->>T: 建转账单 INIT（request_id 唯一索引幂等）
+    T->>B: 查询收款账户，校验户名
+    T->>T: INIT -> PROCESSING
+    T->>TC: 开启全局事务，得到 XID
+    T->>A: Try：冻结资金（HTTP，请求头带 XID）
+    A->>TC: 注册分支 transferOut
+    T->>B: Try：登记待入账
+    B->>TC: 注册分支 transferIn
+    alt 所有 Try 成功
+        T->>TC: 全局提交
+        TC->>A: Confirm：扣减冻结，借 2011 / 贷 3001
+        TC->>B: Confirm：入账，借 3001 / 贷 2011
+        T->>T: PROCESSING -> SUCCESS
+    else 任一步失败
+        T->>TC: 全局回滚
+        TC->>A: Cancel：解冻
+        TC->>B: Cancel：撤销登记
+        T->>T: PROCESSING -> FAILED
+    end
+```
+
+| 阶段 | 付款行（转出） | 收款行（转入） |
+|---|---|---|
+| Try | 可用余额充足则冻结（`frozen_amount += amount`），写 PENDING 流水 | 校验账户状态与户名，写 PENDING 流水，**余额不变** |
+| Confirm | 余额和冻结金额同时减少，流水 POSTED，借 2011 / 贷 3001 | 余额增加，流水 POSTED，借 3001 / 贷 2011 |
+| Cancel | 解冻，流水 CANCELLED | 流水 CANCELLED |
+
+为什么用 TCC 而不是 AT：AT 在一阶段就提交本地事务，全局提交前其他事务可能读到中间状态，而且依赖全局锁；资金场景需要业务层面的“冻结”语义，可用余额要扣除冻结金额，在途资金不能被再次使用。收款行在 Try 阶段不加余额，防止收款人在全局事务回滚之前就把钱花掉。
+
+### 幂等、空回滚、悬挂：手写事务控制表
+
+没有使用 Seata 自带的 `useTCCFence`，而是用 `tcc_branch_log` 表手动实现（`TccBranchGuard`），控制记录与业务操作在同一个本地事务中：
+
+| 阶段 | 控制表中已有记录 | 处理 |
+|---|---|---|
+| Try | 无 | 插入 TRIED，执行冻结 |
+| Try | CANCELLED | **防悬挂**：Cancel 已先执行，拒绝 Try |
+| Try | TRIED / CONFIRMED | 重复 Try，忽略 |
+| Confirm | TRIED | 执行确认，置 CONFIRMED |
+| Confirm | CONFIRMED | **幂等**，直接返回成功 |
+| Cancel | 无 | **空回滚**：插入 CANCELLED，直接返回成功（同时挡住迟到的 Try） |
+| Cancel | CANCELLED | **幂等**，直接返回成功 |
+| Cancel | TRIED | 执行解冻，置 CANCELLED |
+
+`TransferTccIntegrationTest` 用构造的 `BusinessActionContext` 精确控制各阶段的到达顺序，覆盖以上每一行。另有一个并发用例让 30 组 Try 与 Cancel 同时到达，断言无论谁先到，最终都没有残留的冻结资金。
+
+### 结果判定：超时不等于失败
+
+`TransferService` 记录全局事务执行到了哪一步：
+
+- 所有 Try 执行完之前就出现异常：TM 不会发起提交，全局事务必然回滚。即使回滚请求没送到 TC，TC 也会在超时后回滚，所以可以直接判定为 **FAILED**。
+- Try 全部完成，异常出现在提交阶段：提交请求可能已被 TC 接收，结果未知，保持 **PROCESSING** 并记录 xid，等待核实（Step 4 实现按 xid 查询并推进）。
+- 一旦全局事务决定提交，转账即为 **SUCCESS**，由 TC 负责重试 Confirm 直到成功。所以 Confirm/Cancel 只能“成功”或“可重试的失败”，不能有业务性失败。
+
+### 踩过的坑
+
+1. **死锁**：最初 Cancel 用 `SELECT ... FOR UPDATE` 查询一条不存在的控制记录。在 REPEATABLE READ 下这会加间隙锁，而不同分支的 `(xid, branch_id)` 在索引上相邻，多组 Try 与 Cancel 互相等待间隙锁，造成死锁。并发测试复现了这个问题。修复：Cancel 改为“先插入”（插入成功即空回滚，撞唯一索引再加锁读取），并让控制事务使用 READ COMMITTED。
+2. **二阶段拿不到 Try 的参数**：`@BusinessActionContextParameter` 最初只标在接口参数上，Seata 代理拦截的是实现类的方法，读不到这些注解，导致 Confirm/Cancel 的上下文为空、一直失败重试。修复：在实现类参数上标注。已经注册到 TC 的分支上下文无法补救，只能人工处理，所以生产环境必须监控 TC 的重试告警。
+3. **同名资源的路由**：A、B 两行运行同一份代码，向 TC 注册的资源名相同。原实例连接断开时，TC 可能把二阶段请求转给同名资源的其他应用。`TccBranchGuard` 会校验上下文里的银行代码，不属于本行就返回失败，让 TC 稍后重试，避免在错误的银行里做一次“空回滚”，导致冻结资金永远得不到释放。上面第 2 个坑正是被这道校验拦住的。
+
 ## 设计要点
 
 ### 一次入账 = 余额 + 流水 + 分录，同一个本地事务
@@ -170,7 +258,7 @@ UPDATE account SET balance = balance - #{amount}, version = version + 1
 
 - [x] **Step 1** 项目骨架：多模块工程、docker-compose、数据模型与演示数据、服务注册与 Feign 路由
 - [x] **Step 2** 账户领域：开户、查询、存取款；余额变动同时写流水与复式分录；条件更新防超扣；请求号幂等；试算平衡
-- [ ] **Step 3** 跨行转账（Seata TCC）：Try 冻结 / Confirm 扣减入账 / Cancel 解冻；手写事务控制表处理幂等、空回滚、悬挂，再对比 Seata TCC Fence
-- [ ] **Step 4** 接口幂等（`request_id` 唯一约束 + Redis）、转账状态机、异常与超时处理
+- [x] **Step 3** 跨行转账（Seata TCC）：Try 冻结 / Confirm 扣减入账 / Cancel 解冻；手写事务控制表处理幂等、空回滚、悬挂；端到端演示与故障注入
+- [ ] **Step 4** 处理中（PROCESSING）转账单按 xid 核实并推进、Redis 防重复提交、与 Seata TCC Fence 方案对比
 - [ ] **Step 5** 日终对账：流水与分录核对、两行清算往来核对、差错处理
 - [ ] **Step 6** 压测与资金守恒验证（JMeter）；RocketMQ 事务消息方案对比

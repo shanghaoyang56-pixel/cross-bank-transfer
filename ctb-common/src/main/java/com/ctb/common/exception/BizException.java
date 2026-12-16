@@ -19,6 +19,16 @@ public class BizException extends RuntimeException {
         this.errorCode = errorCode;
     }
 
+    private BizException(ErrorCode errorCode, String message, boolean ignored) {
+        super(message);
+        this.errorCode = errorCode;
+    }
+
+    /** 由远程服务返回的错误结果构造，保留对方的原始提示信息 */
+    public static BizException remote(String code, String message) {
+        return new BizException(ErrorCode.fromCode(code), message, true);
+    }
+
     public ErrorCode getErrorCode() {
         return errorCode;
     }

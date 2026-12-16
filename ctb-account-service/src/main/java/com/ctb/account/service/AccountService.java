@@ -177,7 +177,7 @@ public class AccountService {
     }
 
     /** UPDATE 影响 0 行时，查出具体原因返回给调用方 */
-    private BizException explainUpdateFailure(Long accountId, BigDecimal amount) {
+    BizException explainUpdateFailure(Long accountId, BigDecimal amount) {
         Account current = accountMapper.selectById(accountId);
         if (current == null) {
             return new BizException(ErrorCode.ACCOUNT_NOT_FOUND);
@@ -204,7 +204,7 @@ public class AccountService {
                 .stream().findFirst();
     }
 
-    private Account requireAccount(String accountNo) {
+    Account requireAccount(String accountNo) {
         Account account = accountMapper.selectOne(new LambdaQueryWrapper<Account>()
                 .eq(Account::getAccountNo, accountNo));
         if (account == null) {

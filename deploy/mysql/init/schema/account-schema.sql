@@ -83,6 +83,25 @@ CREATE TABLE journal_entry (
     CONSTRAINT ck_je_amount_positive CHECK (amount > 0)
 ) ENGINE = InnoDB COMMENT = '会计分录';
 
+-- TCC 分支事务控制表（手写实现，作用等同于 Seata 的 tcc_fence_log）
+-- 每个 TCC 分支（xid + branch_id）一行，与业务数据在同一个本地事务中读写，用来解决：
+--   幂等  ：Confirm / Cancel 被 TC 重复调用时，看到终态直接返回成功
+--   空回滚：没有执行过 Try（没有记录）就收到 Cancel，插入 CANCELLED 记录后直接返回成功
+--   悬挂  ：空回滚之后迟到的 Try 插入记录时撞唯一索引，拒绝执行，避免冻结的资金再也没人释放
+CREATE TABLE tcc_branch_log (
+    id           BIGINT       NOT NULL AUTO_INCREMENT,
+    xid          VARCHAR(128) NOT NULL COMMENT 'Seata 全局事务 ID',
+    branch_id    BIGINT       NOT NULL COMMENT 'Seata 分支事务 ID',
+    action_name  VARCHAR(64)  NOT NULL COMMENT 'TCC 动作：transferOut / transferIn',
+    biz_no       VARCHAR(64)  NOT NULL COMMENT '业务单号（转账单号）',
+    status       VARCHAR(16)  NOT NULL COMMENT 'TRIED 已预留 / CONFIRMED 已确认 / CANCELLED 已取消',
+    created_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_xid_branch (xid, branch_id),
+    KEY idx_status_created (status, created_at)
+) ENGINE = InnoDB COMMENT = 'TCC 分支事务控制表';
+
 -- 科目表（参考国内商业银行会计科目编号，简化版）
 INSERT INTO gl_account (gl_code, gl_name, gl_type) VALUES
     ('1001', '库存现金',     'ASSET'),

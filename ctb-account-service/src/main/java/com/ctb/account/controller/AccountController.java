@@ -6,10 +6,13 @@ import com.ctb.account.api.dto.AccountTxnDTO;
 import com.ctb.account.api.dto.AmountRequest;
 import com.ctb.account.api.dto.BankInfoDTO;
 import com.ctb.account.api.dto.OpenAccountRequest;
+import com.ctb.account.api.dto.TccTransferRequest;
 import com.ctb.account.api.dto.TrialBalanceDTO;
 import com.ctb.account.config.BankProperties;
 import com.ctb.account.service.AccountService;
 import com.ctb.account.service.LedgerService;
+import com.ctb.account.tcc.TransferInTccAction;
+import com.ctb.account.tcc.TransferOutTccAction;
 import com.ctb.common.api.Result;
 import jakarta.validation.Valid;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,13 +32,18 @@ public class AccountController implements AccountApi {
     private final LedgerService ledgerService;
     private final BankProperties bankProperties;
     private final JdbcTemplate jdbcTemplate;
+    private final TransferOutTccAction transferOutTccAction;
+    private final TransferInTccAction transferInTccAction;
 
     public AccountController(AccountService accountService, LedgerService ledgerService,
-                             BankProperties bankProperties, JdbcTemplate jdbcTemplate) {
+                             BankProperties bankProperties, JdbcTemplate jdbcTemplate,
+                             TransferOutTccAction transferOutTccAction, TransferInTccAction transferInTccAction) {
         this.accountService = accountService;
         this.ledgerService = ledgerService;
         this.bankProperties = bankProperties;
         this.jdbcTemplate = jdbcTemplate;
+        this.transferOutTccAction = transferOutTccAction;
+        this.transferInTccAction = transferInTccAction;
     }
 
     // ----------------------------------------------------------- 服务间接口（AccountApi）
@@ -51,6 +59,27 @@ public class AccountController implements AccountApi {
     @Override
     public Result<AccountDTO> getAccount(String accountNo) {
         return Result.ok(accountService.getAccount(accountNo));
+    }
+
+    /**
+     * TCC Try（付款行）。第一个参数传 null：由 Seata 代理注入 BusinessActionContext（含 XID、分支 ID）。
+     * XID 由 Spring Cloud Alibaba 的拦截器从请求头中取出并绑定到当前线程。
+     */
+    @Override
+    public Result<Void> tryTransferOut(@Valid TccTransferRequest r) {
+        transferOutTccAction.prepare(null, bankProperties.code().getCode(), r.transferNo(), r.accountNo(),
+                r.amount().toPlainString(),
+                "转账至 " + r.counterpartyBank() + " 行 " + r.counterpartyAccountNo());
+        return Result.ok();
+    }
+
+    /** TCC Try（收款行） */
+    @Override
+    public Result<Void> tryTransferIn(@Valid TccTransferRequest r) {
+        transferInTccAction.prepare(null, bankProperties.code().getCode(), r.transferNo(), r.accountNo(),
+                r.amount().toPlainString(), r.accountName(),
+                "来自 " + r.counterpartyBank() + " 行 " + r.counterpartyAccountNo());
+        return Result.ok();
     }
 
     // ----------------------------------------------------------- 银行内部接口
