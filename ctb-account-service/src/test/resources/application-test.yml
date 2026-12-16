@@ -1,0 +1,15 @@
+# 测试：数据源由 Testcontainers(@ServiceConnection) 提供，不连接 Nacos
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+    service-registry:
+      auto-registration:
+        enabled: false
+
+ctb:
+  bank:
+    code: BANK_A
+    database: test
+    bin: "62100001"

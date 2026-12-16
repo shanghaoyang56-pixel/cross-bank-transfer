@@ -87,6 +87,12 @@ java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar
 curl http://localhost:8080/api/banks
 ```
 
+运行测试（需要本机 Docker，集成测试会用 Testcontainers 启动真实的 MySQL 8.0）：
+
+```bash
+mvn test
+```
+
 | 服务 | 地址 |
 |---|---|
 | transfer-service | http://localhost:8080 |
@@ -107,10 +113,63 @@ curl http://localhost:8080/api/banks
 | B | 6220000200000001 | 赵六 | 20000.00 |
 | B | 6220000200000002 | 孙七 | 3000.00 |
 
+## 账户服务接口（Step 2）
+
+以 A 行（8081）为例，B 行端口为 8082：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/accounts` | 开户 `{"customerName":"周八"}` |
+| GET | `/api/accounts/{accountNo}` | 查询账户（余额、冻结金额、可用余额） |
+| POST | `/api/accounts/{accountNo}/deposit` | 存款 `{"requestNo":"uuid","amount":100.00}` |
+| POST | `/api/accounts/{accountNo}/withdraw` | 取款，参数同上 |
+| GET | `/api/accounts/{accountNo}/transactions?limit=20` | 交易流水 |
+| GET | `/api/ledger/trial-balance` | 试算平衡与总分核对 |
+
+```bash
+curl -X POST localhost:8081/api/accounts/6210000100000001/withdraw \
+     -H 'Content-Type: application/json' -d '{"requestNo":"req-001","amount":100}'
+curl localhost:8081/api/ledger/trial-balance
+```
+
+## 设计要点
+
+### 一次入账 = 余额 + 流水 + 分录，同一个本地事务
+
+`AccountService#post` 在一个事务里完成三件事：原子更新余额、写交易流水（含入账后余额）、写一借一贷两条会计分录。任何一步失败都整体回滚，所以不会出现“余额变了但没有流水”或“有流水但借贷不平”的情况。
+
+### 并发扣款：条件更新，而不是“先查后改”
+
+```sql
+UPDATE account SET balance = balance - #{amount}, version = version + 1
+ WHERE id = #{id} AND status = 'ACTIVE' AND balance - frozen_amount >= #{amount}
+```
+
+“检查余额”和“扣减”在同一条语句里完成，由 InnoDB 行锁保证原子性；影响行数为 0 时再查询具体原因（余额不足或状态异常）。考虑过的几种方案：
+
+| 方案 | 问题 / 取舍 |
+|---|---|
+| 先 SELECT 判断余额，再 UPDATE | 两个请求同时读到余额充足，都扣成功，造成超扣 |
+| 乐观锁（`WHERE version = ?`）+ 重试 | 正确，但热点账户冲突时大量请求重试失败，需要额外的重试策略 |
+| `SELECT ... FOR UPDATE` 悲观锁 | 正确，但多一次往返，锁持有时间更长 |
+| **条件更新（本项目采用）** | 一条语句完成判断与扣减，冲突时自然排队，无需重试 |
+
+另外，数据库 `CHECK (balance >= 0)` 约束作为最后一道防线。测试 `concurrentWithdrawalsNeverOverdraw` 用 20 个线程同时从余额 1000 的账户各取 100，断言恰好 10 笔成功、最终余额为 0。
+
+### 幂等：请求号 + 唯一索引
+
+- 客户端为每个请求生成唯一的 `requestNo`，写入流水的 `biz_no`。
+- 快速路径：入账前先按 `requestNo` 查流水，已存在则直接返回首次结果；如果同一个请求号对应的金额或类型不同，返回 `A0409 重复请求`。
+- 兜底：相同请求并发到达、都通过了快速路径时，唯一索引 `(biz_no, account_id, direction)` 让后到的插入失败，它的整个事务（包括已经执行的余额更新）回滚，然后返回先成功那一笔的结果。测试 `concurrentDuplicateRequestsArePostedOnce` 覆盖了这条路径。
+
+### 对账不变量
+
+`GET /api/ledger/trial-balance` 检查两件事：所有科目借方合计等于贷方合计；2011 吸收存款科目余额（总账）等于全部客户账户余额之和（分户账）。集成测试在每个用例结束后都会断言这两点成立。
+
 ## 路线图
 
 - [x] **Step 1** 项目骨架：多模块工程、docker-compose、数据模型与演示数据、服务注册与 Feign 路由
-- [ ] **Step 2** 账户领域：开户、查询、存取款；余额变动同时写流水与复式分录（乐观锁并发控制）
+- [x] **Step 2** 账户领域：开户、查询、存取款；余额变动同时写流水与复式分录；条件更新防超扣；请求号幂等；试算平衡
 - [ ] **Step 3** 跨行转账（Seata TCC）：Try 冻结 / Confirm 扣减入账 / Cancel 解冻；手写事务控制表处理幂等、空回滚、悬挂，再对比 Seata TCC Fence
 - [ ] **Step 4** 接口幂等（`request_id` 唯一约束 + Redis）、转账状态机、异常与超时处理
 - [ ] **Step 5** 日终对账：流水与分录核对、两行清算往来核对、差错处理

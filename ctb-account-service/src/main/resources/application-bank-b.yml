@@ -9,3 +9,4 @@ ctb:
   bank:
     code: BANK_B
     database: bank_b
+    bin: "62200002"

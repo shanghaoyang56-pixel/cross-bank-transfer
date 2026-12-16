@@ -32,6 +32,8 @@
         <spring-cloud.version>2023.0.5</spring-cloud.version>
         <spring-cloud-alibaba.version>2023.0.3.4</spring-cloud-alibaba.version>
         <mybatis-plus.version>3.5.19</mybatis-plus.version>
+        <!-- 覆盖 Spring Boot 3.2 自带的旧版本：Docker Engine 29 需要 Testcontainers 1.21.4+ -->
+        <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
     <dependencyManagement>
