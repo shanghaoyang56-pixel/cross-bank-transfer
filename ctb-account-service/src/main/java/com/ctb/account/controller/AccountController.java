@@ -7,6 +7,7 @@ import com.ctb.account.api.dto.AmountRequest;
 import com.ctb.account.api.dto.BankInfoDTO;
 import com.ctb.account.api.dto.OpenAccountRequest;
 import com.ctb.account.api.dto.TccTransferRequest;
+import com.ctb.account.api.dto.TransferLegDTO;
 import com.ctb.account.api.dto.TrialBalanceDTO;
 import com.ctb.account.config.BankProperties;
 import com.ctb.account.service.AccountService;
@@ -80,6 +81,11 @@ public class AccountController implements AccountApi {
                 r.amount().toPlainString(), r.accountName(),
                 "来自 " + r.counterpartyBank() + " 行 " + r.counterpartyAccountNo());
         return Result.ok();
+    }
+
+    @Override
+    public Result<TransferLegDTO> queryTransferLeg(String transferNo, String direction) {
+        return Result.ok(accountService.queryTransferLeg(transferNo, direction));
     }
 
     // ----------------------------------------------------------- 银行内部接口

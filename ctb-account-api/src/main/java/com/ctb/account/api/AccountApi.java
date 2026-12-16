@@ -3,11 +3,13 @@ package com.ctb.account.api;
 import com.ctb.account.api.dto.AccountDTO;
 import com.ctb.account.api.dto.BankInfoDTO;
 import com.ctb.account.api.dto.TccTransferRequest;
+import com.ctb.account.api.dto.TransferLegDTO;
 import com.ctb.common.api.Result;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 
 /**
  * 账户服务对外（服务间）契约。
@@ -36,4 +38,14 @@ public interface AccountApi {
     /** TCC Try（收款行）：校验收款账户并登记待入账 */
     @PostMapping("/api/tcc/transfer-in/try")
     Result<Void> tryTransferIn(@RequestBody TccTransferRequest request);
+
+    /**
+     * 查询某笔转账在本行的处理状态。转账服务核实“处理中”的转账单时使用：
+     * 两家银行的流水才是资金是否真正变动的事实依据。
+     *
+     * @param direction D 查转出（付款行），C 查转入（收款行）
+     */
+    @GetMapping("/api/tcc/transfers/{transferNo}")
+    Result<TransferLegDTO> queryTransferLeg(@PathVariable("transferNo") String transferNo,
+                                            @RequestParam("direction") String direction);
 }

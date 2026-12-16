@@ -49,7 +49,7 @@ public class TransferService {
         this.executor = executor;
     }
 
-    public TransferDTO transfer(TransferRequest request, boolean injectFault) {
+    public TransferDTO transfer(TransferRequest request, FaultType fault) {
         BankCode payerBank = parseBank(request.payerBank());
         BankCode payeeBank = parseBank(request.payeeBank());
         if (payerBank == payeeBank && request.payerAccountNo().equals(request.payeeAccountNo())) {
@@ -97,7 +97,13 @@ public class TransferService {
 
         TransferProgress progress = new TransferProgress();
         try {
-            executor.execute(order, injectFault, progress);
+            executor.execute(order, fault, progress);
+            if (fault == FaultType.COMMIT_RESPONSE_LOST) {
+                // 全局事务实际已提交，但假装没收到结果：转账单停在 PROCESSING，等待核实任务推进
+                log.warn("[fault] transfer {} committed but response treated as lost, xid={}", order.getTransferNo(), progress.getXid());
+                markUnknown(order, progress.getXid(), "[故障注入] 提交响应丢失，结果待核实");
+                return toDto(reload(order));
+            }
             finish(order, TransferStatus.PROCESSING, TransferStatus.SUCCESS, progress.getXid(), null);
         } catch (Exception e) {
             if (!progress.isTriesCompleted()) {
@@ -105,12 +111,9 @@ public class TransferService {
                 log.info("transfer {} failed and rolled back, xid={}: {}", order.getTransferNo(), progress.getXid(), reason(e));
                 finish(order, TransferStatus.PROCESSING, TransferStatus.FAILED, progress.getXid(), reason(e));
             } else {
-                // 提交阶段异常：结果未知，保持 PROCESSING，等待按 xid 向 TC 查询后再推进（Step 4）
+                // 提交阶段异常：结果未知，保持 PROCESSING，由 TransferReconciler 核实后推进
                 log.error("transfer {} commit outcome unknown, xid={}", order.getTransferNo(), progress.getXid(), e);
-                orderMapper.update(null, new LambdaUpdateWrapper<TransferOrder>()
-                        .set(TransferOrder::getXid, progress.getXid())
-                        .set(TransferOrder::getFailReason, "提交结果未知，待核实：" + reason(e))
-                        .eq(TransferOrder::getId, order.getId()));
+                markUnknown(order, progress.getXid(), "提交结果未知，待核实：" + reason(e));
             }
         }
         return toDto(reload(order));
@@ -135,13 +138,29 @@ public class TransferService {
                 .eq(TransferOrder::getStatus, from)) == 1;
     }
 
-    private void finish(TransferOrder order, TransferStatus from, TransferStatus to, String xid, String failReason) {
-        orderMapper.update(null, new LambdaUpdateWrapper<TransferOrder>()
+    /** 条件推进状态；返回是否推进成功。xid 为空时保留已记录的值 */
+    boolean finish(TransferOrder order, TransferStatus from, TransferStatus to, String xid, String failReason) {
+        LambdaUpdateWrapper<TransferOrder> update = new LambdaUpdateWrapper<TransferOrder>()
                 .set(TransferOrder::getStatus, to)
-                .set(TransferOrder::getXid, xid)
                 .set(TransferOrder::getFailReason, truncate(failReason))
                 .eq(TransferOrder::getId, order.getId())
-                .eq(TransferOrder::getStatus, from));
+                .eq(TransferOrder::getStatus, from);
+        if (xid != null) {
+            update.set(TransferOrder::getXid, xid);
+        }
+        return orderMapper.update(null, update) == 1;
+    }
+
+    /** 结果未知：状态保持 PROCESSING，只记录原因 */
+    void markUnknown(TransferOrder order, String xid, String reason) {
+        LambdaUpdateWrapper<TransferOrder> update = new LambdaUpdateWrapper<TransferOrder>()
+                .set(TransferOrder::getFailReason, truncate(reason))
+                .eq(TransferOrder::getId, order.getId())
+                .eq(TransferOrder::getStatus, TransferStatus.PROCESSING);
+        if (xid != null) {
+            update.set(TransferOrder::getXid, xid);
+        }
+        orderMapper.update(null, update);
     }
 
     // ------------------------------------------------------------------ helpers
@@ -162,8 +181,19 @@ public class TransferService {
                 && a.getAmount().compareTo(b.getAmount()) == 0;
     }
 
+    /**
+     * 异常原因说明。Seata 在 TM 侧抛出的是受检异常（如提交前检测到超时），经过 Spring 代理会被包装成
+     * UndeclaredThrowableException，消息为空，所以这里取最底层的原因。
+     */
     private static String reason(Exception e) {
-        return e instanceof BizException ? e.getMessage() : e.getClass().getSimpleName() + ": " + e.getMessage();
+        if (e instanceof BizException) {
+            return e.getMessage();
+        }
+        Throwable root = e;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getClass().getSimpleName() + ": " + root.getMessage();
     }
 
     private static String truncate(String s) {
@@ -179,7 +209,7 @@ public class TransferService {
         return orderMapper.selectById(order.getId());
     }
 
-    private static TransferDTO toDto(TransferOrder o) {
+    static TransferDTO toDto(TransferOrder o) {
         return new TransferDTO(o.getTransferNo(), o.getRequestId(), o.getPayerBank(), o.getPayerAccountNo(),
                 o.getPayeeBank(), o.getPayeeAccountNo(), o.getPayeeName(), o.getAmount(), o.getCurrency(),
                 o.getStatus().name(), o.getXid(), o.getFailReason(), o.getCreatedAt(), o.getUpdatedAt());

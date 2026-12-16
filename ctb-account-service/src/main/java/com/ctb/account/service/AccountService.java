@@ -7,6 +7,7 @@ import com.ctb.account.api.dto.AccountDTO;
 import com.ctb.account.api.dto.AccountTxnDTO;
 import com.ctb.account.api.dto.AmountRequest;
 import com.ctb.account.api.dto.OpenAccountRequest;
+import com.ctb.account.api.dto.TransferLegDTO;
 import com.ctb.account.config.BankProperties;
 import com.ctb.account.domain.Account;
 import com.ctb.account.domain.AccountStatus;
@@ -111,6 +112,23 @@ public class AccountService {
                         .orderByDesc(AccountTxn::getId)
                         .last("LIMIT " + Math.max(1, Math.min(limit, 200))))
                 .stream().map(AccountService::toDto).toList();
+    }
+
+    /** 按转账单号和方向查询本行流水，没有流水时返回 NONE */
+    public TransferLegDTO queryTransferLeg(String transferNo, String direction) {
+        Direction d;
+        try {
+            d = Direction.valueOf(direction);
+        } catch (IllegalArgumentException e) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "direction 只能是 D 或 C");
+        }
+        return txnMapper.selectList(new LambdaQueryWrapper<AccountTxn>()
+                        .eq(AccountTxn::getBizNo, transferNo)
+                        .eq(AccountTxn::getDirection, d)
+                        .in(AccountTxn::getTxnType, TxnType.TRANSFER_OUT, TxnType.TRANSFER_IN))
+                .stream().findFirst()
+                .map(t -> new TransferLegDTO(transferNo, direction, t.getStatus().name(), t.getAccountNo(), t.getAmount()))
+                .orElse(TransferLegDTO.none(transferNo, direction));
     }
 
     // ------------------------------------------------------------------ 存取款

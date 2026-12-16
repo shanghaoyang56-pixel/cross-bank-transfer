@@ -103,6 +103,14 @@ curl -X POST localhost:8080/api/transfers -H 'Content-Type: application/json' -d
 python3 scripts/e2e_demo.py
 ```
 
+追加演示“结果未知 → 自动核实”（场景 6、7，约 2 分钟）。transfer-service 需要额外带上缩短核实等待时间的参数：
+
+```bash
+java -jar ctb-transfer-service/target/ctb-transfer-service-0.1.0-SNAPSHOT.jar --ctb.transfer.fault-injection-enabled=true \
+     --ctb.transfer.reconcile.min-age-seconds=40 --ctb.transfer.reconcile.interval-ms=5000
+python3 scripts/e2e_demo.py --reconcile
+```
+
 运行测试（需要本机 Docker，集成测试会用 Testcontainers 启动真实的 MySQL 8.0）：
 
 ```bash
@@ -211,14 +219,60 @@ sequenceDiagram
 `TransferService` 记录全局事务执行到了哪一步：
 
 - 所有 Try 执行完之前就出现异常：TM 不会发起提交，全局事务必然回滚。即使回滚请求没送到 TC，TC 也会在超时后回滚，所以可以直接判定为 **FAILED**。
-- Try 全部完成，异常出现在提交阶段：提交请求可能已被 TC 接收，结果未知，保持 **PROCESSING** 并记录 xid，等待核实（Step 4 实现按 xid 查询并推进）。
+- Try 全部完成，异常出现在提交阶段：提交请求可能已被 TC 接收，结果未知，保持 **PROCESSING** 并记录 xid，由核实任务向两家银行查询后推进（见下一节）。
 - 一旦全局事务决定提交，转账即为 **SUCCESS**，由 TC 负责重试 Confirm 直到成功。所以 Confirm/Cancel 只能“成功”或“可重试的失败”，不能有业务性失败。
+
+### 结果未知的转账单：核实与推进（Step 4）
+
+`TransferReconciler` 定时扫描在 INIT / PROCESSING 停留超过 `min-age-seconds`（默认 60 秒，必须大于 30 秒的全局事务超时）的转账单，向两家银行查询这笔转账的流水状态（`GET /api/tcc/transfers/{transferNo}?direction=D|C`），按以下规则推进：
+
+| 付款行 / 收款行流水 | 判定 | 理由 |
+|---|---|---|
+| 一方 POSTED、一方 CANCELLED | 保持 PROCESSING，告警人工处理 | 不应出现，说明资金状态不一致 |
+| 任一方 POSTED | SUCCESS | Confirm 只会在全局提交后发生；另一方即使仍是 PENDING，TC 也会继续重试 |
+| 任一方 CANCELLED | FAILED | Cancel 只会在全局回滚后发生 |
+| 两方都是 NONE | FAILED | 已超过全局事务超时，TC 必然已回滚，迟到的 Try 也无法再注册分支 |
+| 有 PENDING，没有二阶段结果 | 暂不处理 | TC 还在推进二阶段 |
+| 转账单停在 INIT | FAILED | 还没调用过任何银行就中断了 |
+
+也可以手动触发：`POST /api/transfers/{transferNo}/reconcile`，规则相同，停留时间不足时不处理。状态推进都是条件更新（`WHERE status = 原状态`），多个实例同时核实也不会重复推进。
+
+**为什么不直接问 Seata TC？** TC 只保存进行中的全局事务，事务结束后会话就被删除，再查只能得到 `Finished`。端到端演示里，场景 6（已提交）和场景 7（已回滚）向 TC 查询得到的都是 `Finished`，分不清结果。所以以两家银行的流水为准，TC 状态只写进日志辅助排查。
+
+用于演示的故障注入（`X-Fault-Injection` 请求头，需开启 `ctb.transfer.fault-injection-enabled`）：
+
+| 取值 | 模拟的情况 | 转账单 | 核实后 |
+|---|---|---|---|
+| `AFTER_TRIES` | 两个 Try 都成功后、提交前抛异常 | FAILED | — |
+| `COMMIT_RESPONSE_LOST` | 全局事务已提交，但 TM 没收到结果 | PROCESSING | SUCCESS |
+| `TIMEOUT_AFTER_TRIES` | Try 全部完成后卡住 35 秒，超过全局事务超时 | PROCESSING | FAILED |
+
+`TIMEOUT_AFTER_TRIES` 场景里，Seata 的 TM 在提交前发现事务已超时，于是改为回滚（`client detected transaction timeout before commit, so change to rollback`）。这种情况的结果其实是确定的，但代码统一按“提交阶段异常 → 结果未知”交给核实任务处理：宁可多等一轮，也不在没有确认的情况下宣布结果。
+
+### 手写控制表 vs Seata TCC Fence
+
+Seata 自带的 TCC Fence（`useTCCFence = true`，表 `tcc_fence_log`）解决的是同样三个问题。下表对比依据 Seata 2.1.0 的源码（`SpringFenceHandler`、`SpringFenceConfig`）：
+
+| | 本项目 `TccBranchGuard` | Seata TCC Fence |
+|---|---|---|
+| 控制表 | `tcc_branch_log`（另有 `biz_no` 便于按业务单号排查） | `tcc_fence_log` |
+| 状态 | TRIED / CONFIRMED / CANCELLED | 1 TRIED / 2 COMMITTED / 3 ROLLBACKED / 4 SUSPENDED |
+| 空回滚 | Cancel **先插入** CANCELLED，插入成功即空回滚 | 先 `SELECT ... FOR UPDATE`，查不到再插入 SUSPENDED |
+| 事务隔离级别 | 显式设为 READ COMMITTED（不加间隙锁） | 默认 `TransactionTemplate`，即数据库默认的 REPEATABLE READ |
+| 历史记录清理 | `TccBranchLogCleaner`：定期删除超过 7 天、已结束的记录 | 内置清理任务，删除已结束（状态 2/3/4）的记录 |
+| 跨行路由保护 | 二阶段校验上下文中的银行代码 | 无（与业务无关） |
+| 接入成本 | 需要自己写、自己测 | 加一个注解参数、建一张表、配置数据源 |
+
+Seata Fence 的空回滚处理方式和本项目第一版相同。第一版在 REPEATABLE READ 下的并发测试中出现过间隙锁死锁（见下文“踩过的坑”）。如果改用 Seata Fence，建议用 `concurrentTryAndCancelNeverLeakFrozenFunds` 这类并发用例验证一遍，再决定是否需要调整数据源的隔离级别。
+
+关于 Redis：路线图里原本计划用 Redis 做防重复提交，最后没有做。幂等的依据是数据库唯一索引（`transfer_order.request_id`、`account_txn` 的 `(biz_no, account_id, direction)`），它们已经在并发测试中验证过。Redis 只能挡住一部分重复请求，挡不住的仍然要靠唯一索引，引入它只会多一个需要保持一致的组件。等到请求量大到唯一索引冲突本身成为瓶颈时再考虑。
 
 ### 踩过的坑
 
 1. **死锁**：最初 Cancel 用 `SELECT ... FOR UPDATE` 查询一条不存在的控制记录。在 REPEATABLE READ 下这会加间隙锁，而不同分支的 `(xid, branch_id)` 在索引上相邻，多组 Try 与 Cancel 互相等待间隙锁，造成死锁。并发测试复现了这个问题。修复：Cancel 改为“先插入”（插入成功即空回滚，撞唯一索引再加锁读取），并让控制事务使用 READ COMMITTED。
 2. **二阶段拿不到 Try 的参数**：`@BusinessActionContextParameter` 最初只标在接口参数上，Seata 代理拦截的是实现类的方法，读不到这些注解，导致 Confirm/Cancel 的上下文为空、一直失败重试。修复：在实现类参数上标注。已经注册到 TC 的分支上下文无法补救，只能人工处理，所以生产环境必须监控 TC 的重试告警。
 3. **同名资源的路由**：A、B 两行运行同一份代码，向 TC 注册的资源名相同。原实例连接断开时，TC 可能把二阶段请求转给同名资源的其他应用。`TccBranchGuard` 会校验上下文里的银行代码，不属于本行就返回失败，让 TC 稍后重试，避免在错误的银行里做一次“空回滚”，导致冻结资金永远得不到释放。上面第 2 个坑正是被这道校验拦住的。
+4. **`Set.of` 遇到重复元素会抛异常**：核实任务最初用 `Set.of(付款行状态, 收款行状态)` 做判断，两边状态相同（例如都是 NONE）时直接抛 `IllegalArgumentException`，导致这类转账单永远核实不了。单元测试发现了这个问题，已改为 `List.of`。
 
 ## 设计要点
 
@@ -259,6 +313,6 @@ UPDATE account SET balance = balance - #{amount}, version = version + 1
 - [x] **Step 1** 项目骨架：多模块工程、docker-compose、数据模型与演示数据、服务注册与 Feign 路由
 - [x] **Step 2** 账户领域：开户、查询、存取款；余额变动同时写流水与复式分录；条件更新防超扣；请求号幂等；试算平衡
 - [x] **Step 3** 跨行转账（Seata TCC）：Try 冻结 / Confirm 扣减入账 / Cancel 解冻；手写事务控制表处理幂等、空回滚、悬挂；端到端演示与故障注入
-- [ ] **Step 4** 处理中（PROCESSING）转账单按 xid 核实并推进、Redis 防重复提交、与 Seata TCC Fence 方案对比
+- [x] **Step 4** 结果未知的转账单按两行流水核实并推进；提交响应丢失、全局事务超时两种故障演示；TCC 控制表定期清理；与 Seata TCC Fence 对比
 - [ ] **Step 5** 日终对账：流水与分录核对、两行清算往来核对、差错处理
 - [ ] **Step 6** 压测与资金守恒验证（JMeter）；RocketMQ 事务消息方案对比

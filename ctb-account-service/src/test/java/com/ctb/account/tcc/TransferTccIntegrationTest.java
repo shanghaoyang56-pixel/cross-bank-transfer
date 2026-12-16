@@ -284,6 +284,63 @@ class TransferTccIntegrationTest {
                 .isEqualTo(ErrorCode.ACCOUNT_NAME_MISMATCH);
     }
 
+    // ------------------------------------------------------------------ 转账状态查询
+
+    @Test
+    void transferLegStatusFollowsTccLifecycle() {
+        String no = accountWithBalance("1000.00");
+        Branch confirmed = branch(no, "100.00");
+        Branch cancelled = branch(no, "100.00");
+
+        assertThat(leg(confirmed)).isEqualTo("NONE");
+        tryOut(confirmed);
+        tryOut(cancelled);
+        assertThat(leg(confirmed)).isEqualTo("PENDING");
+
+        outAction.confirm(confirmed.ctx);
+        outAction.cancel(cancelled.ctx);
+        assertThat(leg(confirmed)).isEqualTo("POSTED");
+        assertThat(leg(cancelled)).isEqualTo("CANCELLED");
+        // 方向不同（本行不是收款行）时查不到
+        assertThat(accountService.queryTransferLeg(confirmed.transferNo, "C").status()).isEqualTo("NONE");
+    }
+
+    private String leg(Branch b) {
+        return accountService.queryTransferLeg(b.transferNo, "D").status();
+    }
+
+    // ------------------------------------------------------------------ 控制表清理
+
+    @Autowired
+    TccBranchLogCleaner cleaner;
+    @Autowired
+    org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+
+    @Test
+    void cleanupRemovesOnlyOldFinishedBranches() {
+        String no = accountWithBalance("1000.00");
+        Branch oldConfirmed = branch(no, "1.00");
+        Branch oldTried = branch(no, "1.00");
+        Branch recentCancelled = branch(no, "1.00");
+        tryOut(oldConfirmed);
+        outAction.confirm(oldConfirmed.ctx);
+        tryOut(oldTried);
+        outAction.cancel(recentCancelled.ctx);
+        for (Branch b : List.of(oldConfirmed, oldTried)) {
+            jdbcTemplate.update("UPDATE tcc_branch_log SET updated_at = NOW(3) - INTERVAL 30 DAY WHERE xid = ?",
+                    b.ctx.getXid());
+        }
+
+        cleaner.cleanup(7);
+
+        assertThat(branchLogMapper.selectByBranch(oldConfirmed.ctx.getXid(), oldConfirmed.ctx.getBranchId())).isNull();
+        // 未结束的分支（TRIED）无论多旧都保留
+        assertThat(status(oldTried)).isEqualTo(TccStatus.TRIED);
+        // 保留期内的 CANCELLED 继续承担防悬挂作用
+        assertThat(status(recentCancelled)).isEqualTo(TccStatus.CANCELLED);
+        outAction.cancel(oldTried.ctx);
+    }
+
     // ------------------------------------------------------------------ 路由保护
 
     /** 二阶段请求被路由到了错误的银行：拒绝（返回 false 让 TC 重试），不能在本行做空回滚 */

@@ -6,9 +6,13 @@
 （docker compose -f deploy/docker-compose.yml down -v && ... up -d）；
 三个服务已启动，transfer-service 带参数 --ctb.transfer.fault-injection-enabled=true。
 
-用法：python3 scripts/e2e_demo.py
+用法：
+  python3 scripts/e2e_demo.py              # 场景 1-5，约几秒
+  python3 scripts/e2e_demo.py --reconcile  # 追加场景 6-7（结果未知 -> 核实），约 2 分钟
+      需要 transfer-service 额外带参数：
+      --ctb.transfer.reconcile.min-age-seconds=40 --ctb.transfer.reconcile.interval-ms=5000
 """
-import json, urllib.request
+import json, sys, time, urllib.request
 def call(method, url, body=None, headers=None):
     req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None,
                                  headers={"Content-Type": "application/json", **(headers or {})})
@@ -39,3 +43,28 @@ for bank, port in (("A",8081),("B",8082)):
     tb = call("GET", f"http://localhost:{port}/api/ledger/trial-balance")["data"]
     lines = ", ".join(f"{l['glCode']} 借{l['debit']} 贷{l['credit']}" for l in tb["lines"])
     print(f"{bank} 行试算：{lines}  借贷平衡={tb['balanced']} 总分核对={tb['depositReconciled']}")
+
+if "--reconcile" in sys.argv:
+    def status(no):
+        d = call("GET", f"http://localhost:8080/api/transfers/{no}")["data"]
+        return f"{d['status']}  reason={d['failReason']}"
+    print()
+    print("场景6 提交成功但响应丢失：张三(A) -> 赵六(B) 50")
+    t6 = transfer("e2e-6", A1, B1, "赵六", 50, "COMMIT_RESPONSE_LOST")
+    print("   资金实际已转移：", acct("A",A1), "|", acct("B",B1))
+    print("场景7 Try 后卡住超过全局事务超时（约 35 秒）：李四(A) -> 孙七(B) 80")
+    t7 = transfer("e2e-7", A2, B2, "孙七", 80, "TIMEOUT_AFTER_TRIES")
+    print("   TC 已超时回滚，冻结已释放：", acct("A",A2), "|", acct("B",B2))
+    print("等待核实任务（停留超过 40 秒后，每 5 秒扫描一次）...")
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        time.sleep(5)
+        s6, s7 = status(t6["transferNo"]), status(t7["transferNo"])
+        if not s6.startswith("PROCESSING") and not s7.startswith("PROCESSING"):
+            break
+    print("  场景6 核实后：", status(t6["transferNo"]))
+    print("  场景7 核实后：", status(t7["transferNo"]))
+    for bank, port in (("A",8081),("B",8082)):
+        tb = call("GET", f"http://localhost:{port}/api/ledger/trial-balance")["data"]
+        print(f"{bank} 行：借贷平衡={tb['balanced']} 总分核对={tb['depositReconciled']}")
+

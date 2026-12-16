@@ -51,3 +51,14 @@ seata:
     type: file
   config:
     type: file
+
+ctb:
+  transfer:
+    # 故障注入仅用于本地演示，生产必须为 false
+    fault-injection-enabled: false
+    reconcile:
+      enabled: true
+      # 必须大于全局事务超时（30s）
+      min-age-seconds: 60
+      interval-ms: 30000
+      batch-size: 100

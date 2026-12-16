@@ -63,7 +63,7 @@ class TransferServiceIntegrationTest {
 
     @Test
     void successfulTransferCallsBothTriesAndSucceeds() {
-        TransferDTO result = transferService.transfer(request("100.00"), false);
+        TransferDTO result = transferService.transfer(request("100.00"), FaultType.NONE);
 
         assertThat(result.status()).isEqualTo("SUCCESS");
         ArgumentCaptor<TccTransferRequest> out = ArgumentCaptor.forClass(TccTransferRequest.class);
@@ -80,7 +80,7 @@ class TransferServiceIntegrationTest {
     void payerTryFailureFailsTransferWithoutCallingPayee() {
         when(bankA.tryTransferOut(any())).thenReturn(Result.fail("B0420", "可用余额不足: 可用余额 0.00，需要 100.00"));
 
-        TransferDTO result = transferService.transfer(request("100.00"), false);
+        TransferDTO result = transferService.transfer(request("100.00"), FaultType.NONE);
 
         assertThat(result.status()).isEqualTo("FAILED");
         assertThat(result.failReason()).contains("可用余额不足");
@@ -91,7 +91,7 @@ class TransferServiceIntegrationTest {
     void payeeTryExceptionFailsTransfer() {
         when(bankB.tryTransferIn(any())).thenThrow(new RuntimeException("connect timed out"));
 
-        TransferDTO result = transferService.transfer(request("100.00"), false);
+        TransferDTO result = transferService.transfer(request("100.00"), FaultType.NONE);
 
         assertThat(result.status()).isEqualTo("FAILED");
         assertThat(result.failReason()).contains("connect timed out");
@@ -99,7 +99,7 @@ class TransferServiceIntegrationTest {
 
     @Test
     void faultAfterTriesFailsTransfer() {
-        TransferDTO result = transferService.transfer(request("100.00"), true);
+        TransferDTO result = transferService.transfer(request("100.00"), FaultType.AFTER_TRIES);
 
         assertThat(result.status()).isEqualTo("FAILED");
         assertThat(result.failReason()).contains("故障注入");
@@ -112,7 +112,7 @@ class TransferServiceIntegrationTest {
         when(bankB.getAccount("B404")).thenReturn(Result.fail(ErrorCode.ACCOUNT_NOT_FOUND));
 
         TransferDTO result = transferService.transfer(new TransferRequest(UUID.randomUUID().toString(),
-                "A", "A001", "B", "B404", "赵六", new BigDecimal("100.00")), false);
+                "A", "A001", "B", "B404", "赵六", new BigDecimal("100.00")), FaultType.NONE);
 
         assertThat(result.status()).isEqualTo("FAILED");
         assertThat(result.failReason()).contains("账户不存在");
@@ -122,7 +122,7 @@ class TransferServiceIntegrationTest {
     @Test
     void payeeNameMismatchFailsBeforeGlobalTransaction() {
         TransferDTO result = transferService.transfer(new TransferRequest(UUID.randomUUID().toString(),
-                "A", "A001", "B", "B001", "冒名顶替", new BigDecimal("100.00")), false);
+                "A", "A001", "B", "B001", "冒名顶替", new BigDecimal("100.00")), FaultType.NONE);
 
         assertThat(result.status()).isEqualTo("FAILED");
         assertThat(result.failReason()).contains("户名");
@@ -133,8 +133,8 @@ class TransferServiceIntegrationTest {
     void duplicateRequestIdReturnsSameTransferWithoutRetrying() {
         TransferRequest request = request("100.00");
 
-        TransferDTO first = transferService.transfer(request, false);
-        TransferDTO second = transferService.transfer(request, false);
+        TransferDTO first = transferService.transfer(request, FaultType.NONE);
+        TransferDTO second = transferService.transfer(request, FaultType.NONE);
 
         assertThat(second.transferNo()).isEqualTo(first.transferNo());
         assertThat(second.status()).isEqualTo("SUCCESS");
@@ -144,10 +144,10 @@ class TransferServiceIntegrationTest {
     @Test
     void reusedRequestIdWithDifferentAmountIsRejected() {
         String requestId = UUID.randomUUID().toString();
-        transferService.transfer(new TransferRequest(requestId, "A", "A001", "B", "B001", "赵六", new BigDecimal("100.00")), false);
+        transferService.transfer(new TransferRequest(requestId, "A", "A001", "B", "B001", "赵六", new BigDecimal("100.00")), FaultType.NONE);
 
         assertThatThrownBy(() -> transferService.transfer(
-                new TransferRequest(requestId, "A", "A001", "B", "B001", "赵六", new BigDecimal("999.00")), false))
+                new TransferRequest(requestId, "A", "A001", "B", "B001", "赵六", new BigDecimal("999.00")), FaultType.NONE))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).getErrorCode())
                 .isEqualTo(ErrorCode.DUPLICATE_REQUEST);
@@ -156,7 +156,7 @@ class TransferServiceIntegrationTest {
     @Test
     void transferToSameAccountIsRejected() {
         assertThatThrownBy(() -> transferService.transfer(new TransferRequest(UUID.randomUUID().toString(),
-                "A", "A001", "A", "A001", "张三", new BigDecimal("1.00")), false))
+                "A", "A001", "A", "A001", "张三", new BigDecimal("1.00")), FaultType.NONE))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).getErrorCode())
                 .isEqualTo(ErrorCode.TRANSFER_SAME_ACCOUNT);
